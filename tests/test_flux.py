@@ -105,6 +105,23 @@ class Worlds(Base):
         self.assertIsNone(ft.backup_before_change(world, build))
 
 
+class Hourly(Base):
+    def test_copies_a_changed_world_and_keeps_three_days(self):
+        world = self.world(329)
+        os.utime(world, (1_000_000, 1_000_000))
+        self.assertIsNotNone(ft.hourly_backup(world))
+        self.assertIsNone(ft.hourly_backup(world), 'unchanged worlds are not copied again')
+        folder = self.data / 'backups'
+        for hour in range(80):
+            (folder / f'flux-20200101-{hour:06}-hourly-FluxWorld.wld').write_bytes(b'x')
+        os.utime(world, (2_000_000, 2_000_000))
+        ft.hourly_backup(world)
+        self.assertEqual(len(list(folder.glob('flux-*-hourly-*'))), 72)
+
+    def test_not_while_it_is_being_written(self):
+        self.assertIsNone(ft.hourly_backup(self.world(329)))
+
+
 class Versions(Base):
     def test_vanilla_file_names(self):
         self.assertEqual(ft.vanilla_version('terraria-server-1462.zip'), '1.4.6.2')

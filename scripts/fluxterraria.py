@@ -451,6 +451,35 @@ def write_version_log(build):
         old.unlink(missing_ok=True)
 
 
+def hourly_backup(world, keep_hours=72):
+    """A copy of the world per hour for three days. An unchanged world is not copied again."""
+    try:
+        info = world.stat()
+    except OSError:
+        return None
+    folder = data_dir() / 'backups'
+    folder.mkdir(parents=True, exist_ok=True)
+    kept = sorted(folder.glob(f'flux-*-hourly-{world.name}'))
+    now = time.time()
+    # Not while the server may still be writing it.
+    if now - info.st_mtime < 20:
+        return None
+    if kept:
+        last = kept[-1].stat()
+        if (int(last.st_mtime), last.st_size) == (int(info.st_mtime), info.st_size):
+            return None
+    if shutil.disk_usage(folder).free < max(5 * info.st_size, 200_000_000):
+        log('not enough free disk for a world backup')
+        return None
+    target = folder / f'flux-{time.strftime("%Y%m%d-%H%M%S")}-hourly-{world.name}'
+    partial = target.with_name(target.name + '.partial')
+    shutil.copy2(world, partial)
+    partial.replace(target)
+    for old in sorted(folder.glob(f'flux-*-hourly-{world.name}'))[:-keep_hours]:
+        old.unlink(missing_ok=True)
+    return target
+
+
 # ── launch ──────────────────────────────────────────────────────────────────
 
 def vanilla_serverconfig(settings, config):
@@ -923,8 +952,17 @@ class Supervisor:
                 continue
             began, next_check = time.time(), time.time() + self.settings['update_minutes'] * 60
             updater = None
+            next_backup = time.time() + 3600
             while self.process.poll() is None and not self.stopping.is_set():
                 self.stopping.wait(2)
+                if time.time() >= next_backup and self.state == 'running':
+                    try:
+                        made = hourly_backup(data_dir() / self.settings['world'])
+                    except OSError as error:
+                        log(f'world backup failed: {error}')
+                        made = None
+                    # Skipped (still being written, unchanged): look again shortly.
+                    next_backup = time.time() + (3600 if made else 60)
                 if time.time() >= next_check and self.state == 'running' and not (updater and updater.is_alive()):
                     next_check = time.time() + self.settings['update_minutes'] * 60
                     updater = threading.Thread(target=self.check_update, daemon=True)

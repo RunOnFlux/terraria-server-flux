@@ -45,6 +45,11 @@ read; the variables win over them.
 environment variable (an app's spec is public). If `config.json` cannot be parsed the server does
 not start, rather than come up without a password.
 
+## Backups
+
+A copy of the world every hour, kept three days (`/tshock/backups/flux-*-hourly-*`), on both
+editions. TShock also keeps its own, as configured in `config.json`.
+
 ## Changing edition or version
 
 The world is copied to `/tshock/backups/` before a different build opens it. A world saved by a newer
