@@ -158,6 +158,10 @@ def settings_from(env, args):
     size = SIZES.get(str(env.get('WORLD_SIZE') or '').strip().lower())
     if size is None:
         size = '1' if small else SIZES.get(str(cli.get('autocreate') or '').strip(), '2')
+    elif size == '3' and small and edition == 'vanilla':
+        # A large vanilla world needs about 1.07 GB just idling: it would be killed in a loop.
+        log('a large world does not fit in 1 GB on vanilla: a new world is made medium')
+        size = '2'
 
     try:
         players = int(env.get('MAX_PLAYERS') or cli.get('maxplayers') or 255)

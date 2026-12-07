@@ -43,6 +43,13 @@ class Settings(Base):
         self.assertEqual((s['world'], s['size'], s['evil'], s['difficulty'], s['edition']),
                          ('Other.wld', '3', 'crimson', '3', 'tshock'))
 
+    def test_a_large_vanilla_world_is_made_medium_on_a_small_plan(self):
+        with mock.patch.object(ft, 'memory_limit_mb', return_value=1000):
+            self.assertEqual(ft.settings_from({'WORLD_SIZE': 'Large'}, [])['size'], '2')
+            self.assertEqual(ft.settings_from({'WORLD_SIZE': 'Large', 'TERRARIA_EDITION': 'TShock'}, [])['size'], '3')
+        with mock.patch.object(ft, 'memory_limit_mb', return_value=2000):
+            self.assertEqual(ft.settings_from({'WORLD_SIZE': 'Large'}, [])['size'], '3')
+
     def test_world_size_follows_the_memory_when_nobody_chose(self):
         with mock.patch.object(ft, 'memory_limit_mb', return_value=1000):
             self.assertEqual(ft.settings_from({}, [])['size'], '1')
