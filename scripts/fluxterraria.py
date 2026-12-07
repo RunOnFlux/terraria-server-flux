@@ -441,6 +441,16 @@ def backup_before_change(world, build):
     return target
 
 
+def write_version_log(build):
+    """Vanilla writes no log files; the panel reads the build from the newest one in logs/."""
+    folder = data_dir() / 'logs'
+    folder.mkdir(parents=True, exist_ok=True)
+    name = f'{time.strftime("%Y-%m-%d_%H-%M-%S")}_flux.log'
+    (folder / name).write_text(f'Terraria Server v{build["terraria"]}\n', encoding='utf-8')
+    for old in sorted(folder.glob('*_flux.log'))[:-5]:
+        old.unlink(missing_ok=True)
+
+
 # ── launch ──────────────────────────────────────────────────────────────────
 
 def vanilla_serverconfig(settings, config):
@@ -822,6 +832,7 @@ class Supervisor:
         prune_installs(directory)
         state_path().write_text(json.dumps({'build': f'{build["edition"]}-{build["version"]}'}))
         if build['edition'] == 'vanilla':
+            write_version_log(build)
             self.start_rest()
         else:
             self.stop_rest()
