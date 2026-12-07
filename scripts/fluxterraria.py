@@ -11,8 +11,8 @@ CLI:  flux-terraria run [game args]   the supervisor
       flux-terraria command <text>    a console command, the answer on stdout
       flux-terraria restart           save and start again (applies config.json)
 """
+import glob
 import hmac
-import io
 import json
 import os
 import re
@@ -151,10 +151,13 @@ def settings_from(env, args):
     if '/' in world or '\\' in world or world.startswith('.') or not world.lower().endswith('.wld'):
         raise Blocked(f'WORLD_FILENAME must be a file name ending in .wld, not "{world}".')
 
-    size = SIZES.get(str(env.get('WORLD_SIZE') or cli.get('autocreate') or '').strip().lower())
+    # WORLD_SIZE is a choice. `-autocreate` is only what a TShock spec happened to carry, and on a
+    # 1 GB plan a medium vanilla world leaves too little memory.
+    limit = memory_limit_mb()
+    small = limit is not None and limit < 1500
+    size = SIZES.get(str(env.get('WORLD_SIZE') or '').strip().lower())
     if size is None:
-        limit = memory_limit_mb()
-        size = '1' if limit is not None and limit < 1500 else '2'
+        size = '1' if small else SIZES.get(str(cli.get('autocreate') or '').strip(), '2')
 
     try:
         players = int(env.get('MAX_PLAYERS') or cli.get('maxplayers') or 255)
@@ -192,6 +195,8 @@ def read_config():
         data = json.loads(path.read_text(encoding='utf-8-sig'))
         if not isinstance(data, dict) or not isinstance(data.get('Settings', {}), dict):
             raise ValueError('not an object')
+        if data and 'Settings' not in data:
+            raise ValueError('no "Settings" section (an old TShock layout?)')
     except (OSError, ValueError) as error:
         raise Blocked(f'config.json cannot be read ({error}). Fix or delete it, then restart: '
                       'the server will not start without knowing your password.') from error
@@ -264,13 +269,26 @@ def install_dir(edition, version):
     return flux_dir() / 'server' / f'{edition}-{version}'
 
 
+def intact(directory, meta):
+    """Every file the install wrote is still there at its size. The marker alone proves nothing: it
+    can reach the other node before the binaries do."""
+    files = meta.get('files')
+    if not files:
+        return False
+    try:
+        return all((directory / name).stat().st_size == size for name, size in files.items())
+    except OSError:
+        return False
+
+
 def installed(edition):
-    """[(version, meta)] newest first."""
+    """[(version, meta)] newest first, whole installs only."""
     out = []
     for marker in (flux_dir() / 'server').glob(f'{edition}-*/.flux.json'):
         try:
             meta = json.loads(marker.read_text())
-            out.append((meta['version'], meta))
+            if intact(marker.parent, meta):
+                out.append((meta['version'], meta))
         except (OSError, ValueError, KeyError):
             continue
     return sorted(out, key=lambda item: version_tuple(item[0]), reverse=True)
@@ -324,8 +342,8 @@ def safe_target(root, name):
     return target
 
 
-def unpack_vanilla(payload, destination):
-    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+def unpack_vanilla(package, destination):
+    with zipfile.ZipFile(package) as archive:
         members = [n for n in archive.namelist() if re.match(r'^\d+/Linux/.', n)]
         if not members:
             raise ValueError('no Linux server in the archive')
@@ -335,17 +353,20 @@ def unpack_vanilla(payload, destination):
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(archive.read(name))
+            with archive.open(name) as source, target.open('wb') as sink:
+                shutil.copyfileobj(source, sink)
     (destination / 'TerrariaServer.bin.x86_64').chmod(0o755)
 
 
-def unpack_tshock(payload, destination):
-    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+def unpack_tshock(package, destination):
+    inner_tar = destination.with_name(destination.name + '.tar')
+    with zipfile.ZipFile(package) as archive:
         inner = [n for n in archive.namelist() if n.endswith('.tar')]
         if not inner:
             raise ValueError('no tar in the TShock archive')
-        tar_bytes = archive.read(inner[0])
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
+        with archive.open(inner[0]) as source, inner_tar.open('wb') as sink:
+            shutil.copyfileobj(source, sink)
+    with tarfile.open(inner_tar) as tar:
         for member in tar.getmembers():
             target = safe_target(destination, member.name)
             if member.isdir():
@@ -355,23 +376,63 @@ def unpack_tshock(payload, destination):
                 with tar.extractfile(member) as source, target.open('wb') as sink:
                     shutil.copyfileobj(source, sink)
                 target.chmod(0o755 if member.mode & 0o111 else 0o644)
+    inner_tar.unlink()
     (destination / 'TShock.Server').chmod(0o755)
 
 
-def install(build):
+def download(url, target):
+    """To disk, not memory: this can run beside a live server on a 1 GB plan."""
+    request = urllib.request.Request(url, headers={'User-Agent': 'flux-terraria-server'})
+    with urllib.request.urlopen(request, timeout=60) as response, target.open('wb') as sink:
+        shutil.copyfileobj(response, sink, 1 << 20)
+        expected = response.headers.get('Content-Length')
+    if expected and target.stat().st_size != int(expected):
+        raise OSError('the download was cut short')
+
+
+def install(build, force=False):
+    """Replaces an install only once the new copy is whole."""
     destination = install_dir(build['edition'], build['version'])
-    if (destination / '.flux.json').exists():
-        return destination
+    try:
+        meta = json.loads((destination / '.flux.json').read_text())
+        if not force and intact(destination, meta):
+            return destination
+    except (OSError, ValueError):
+        pass
     log(f'downloading {build["edition"]} {build["version"]}')
-    payload = http_get(build['url'], timeout=300)
     partial = destination.with_name(destination.name + '.partial')
+    package = destination.with_name(destination.name + '.zip')
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(parents=True)
-    (unpack_vanilla if build['edition'] == 'vanilla' else unpack_tshock)(payload, partial)
-    (partial / '.flux.json').write_text(json.dumps(build))
-    shutil.rmtree(destination, ignore_errors=True)
-    partial.rename(destination)
+    try:
+        download(build['url'], package)
+        (unpack_vanilla if build['edition'] == 'vanilla' else unpack_tshock)(package, partial)
+        files = {str(f.relative_to(partial)): f.stat().st_size for f in partial.rglob('*') if f.is_file()}
+        (partial / '.flux.json').write_text(json.dumps({**build, 'files': files}))
+        shutil.rmtree(destination, ignore_errors=True)
+        partial.rename(destination)
+    finally:
+        package.unlink(missing_ok=True)
+        shutil.rmtree(partial, ignore_errors=True)
     return destination
+
+
+def install_or_fall_back(settings, build, force=False):
+    """A release that cannot be fetched must not take down a server that has a working one."""
+    try:
+        return build, install(build, force)
+    except Exception as error:
+        world = data_dir() / settings['world']
+        for _, meta in installed(settings['edition']):
+            if settings['version'] != 'latest' and meta['version'] != settings['version']:
+                continue
+            try:
+                check_world(world, meta)
+            except Blocked:
+                continue
+            log(f'could not install {build["version"]} ({error}); running {meta["version"]}')
+            return meta, install_dir(meta['edition'], meta['version'])
+        raise
 
 
 def prune_installs(keep):
@@ -459,7 +520,8 @@ def hourly_backup(world, keep_hours=72):
         return None
     folder = data_dir() / 'backups'
     folder.mkdir(parents=True, exist_ok=True)
-    kept = sorted(folder.glob(f'flux-*-hourly-{world.name}'))
+    pattern = f'flux-*-hourly-{glob.escape(world.name)}'
+    kept = sorted(folder.glob(pattern))
     now = time.time()
     # Not while the server may still be writing it.
     if now - info.st_mtime < 20:
@@ -475,7 +537,7 @@ def hourly_backup(world, keep_hours=72):
     partial = target.with_name(target.name + '.partial')
     shutil.copy2(world, partial)
     partial.replace(target)
-    for old in sorted(folder.glob(f'flux-*-hourly-{world.name}'))[:-keep_hours]:
+    for old in sorted(folder.glob(pattern))[:-keep_hours]:
         old.unlink(missing_ok=True)
     return target
 
@@ -492,7 +554,8 @@ def vanilla_serverconfig(settings, config):
         f'difficulty={settings["difficulty"]}',
         f'maxplayers={settings["maxplayers"]}',
         f'port={GAME_PORT}',
-        f'password={clean_line(setting(config, "ServerPassword", ""))}',
+        # Not trimmed: spaces are part of a password.
+        'password=' + re.sub(r'[\r\n\x00]+', '', str(setting(config, 'ServerPassword') or '')),
         f'banlist={data_dir() / "banlist.txt"}',
         'upnp=0',
         'secure=1',
@@ -615,6 +678,9 @@ class Supervisor:
         self.lines = deque(maxlen=2000)
         self.line_count = 0
         self.console_lock = threading.Lock()
+        self.poll_lock = threading.Lock()
+        self.stop_lock = threading.Lock()
+        self.load_failed = False
         self.stopping = threading.Event()
         self.wake = threading.Event()
         self.players_cache = (0.0, [])
@@ -630,6 +696,9 @@ class Supervisor:
             self.line_count += 1
             if not (self.quiet and (ROSTER_END.match(line) or ROSTER_LINE.match(line) or line.strip() in ('', ':'))):
                 print(line, flush=True)
+            if self.state == 'starting' and re.match(r'^(?::\s*)*Load failed', line):
+                self.load_failed = True
+                process.terminate()
             if self.state == 'starting' and 'Server started' in line:
                 self.state, self.started_at = 'running', time.time()
                 log('server is up')
@@ -666,13 +735,15 @@ class Supervisor:
         at, names = self.players_cache
         if self.state != 'running':
             return []
-        # A busy console answers from the cache, so a burst of status requests never queues.
-        if time.time() - at < 20 or self.console_lock.locked():
+        # One poll at a time; everyone else gets the cache instead of queueing on the console.
+        if time.time() - at < 20 or not self.poll_lock.acquire(blocking=False):
             return names
         try:
             names = parse_playing(self.command('playing', until=ROSTER_END, quiet=True))
         except (RuntimeError, OSError):
             names = []
+        finally:
+            self.poll_lock.release()
         self.players_cache = (time.time(), names)
         return names
 
@@ -785,8 +856,39 @@ class Supervisor:
                     return self.reply(503, {'status': '503', 'error': str(error)})
 
         class Server(ThreadingHTTPServer):
+            """The port is public: a fixed number of connections, each with a deadline, so slow or
+            idle clients cannot pile up threads beside the game."""
             daemon_threads = True
             allow_reuse_address = True
+            slots = threading.BoundedSemaphore(32)
+
+            def process_request(self, request, client_address):
+                if not self.slots.acquire(blocking=False):
+                    self.shutdown_request(request)
+                    return
+                try:
+                    super().process_request(request, client_address)
+                except RuntimeError:
+                    self.slots.release()
+                    self.shutdown_request(request)
+
+            def process_request_thread(self, request, client_address):
+                def cut():
+                    try:
+                        request.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                deadline = threading.Timer(15, cut)
+                deadline.daemon = True
+                deadline.start()
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    deadline.cancel()
+                    self.slots.release()
+
+            def handle_error(self, request, client_address):
+                pass
 
         try:
             self.rest = Server(('0.0.0.0', int(os.environ.get('FLUX_REST_PORT', REST_PORT))), Handler)
@@ -835,14 +937,15 @@ class Supervisor:
 
     # lifecycle ------------------------------------------------------------
 
-    def launch(self):
+    def launch(self, reinstall=False):
         self.settings = settings_from(os.environ, self.args)
         self.state, self.reason = 'installing', None
         build = resolve(self.settings)
-        self.build = build
-        directory = install(build)
         world = data_dir() / self.settings['world']
+        self.build = build
         check_world(world, build)
+        build, directory = install_or_fall_back(self.settings, build, reinstall)
+        self.build = build
         env = dict(os.environ)
         if build['edition'] == 'vanilla':
             config = ensure_vanilla_config()
@@ -866,7 +969,7 @@ class Supervisor:
         else:
             self.stop_rest()
         log(f'starting {build["edition"]} {build["version"]} (Terraria {build["terraria"]})')
-        self.state, self.players_cache = 'starting', (0.0, [])
+        self.state, self.players_cache, self.load_failed = 'starting', (0.0, []), False
         self.process = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         start_new_session=True)
@@ -875,6 +978,12 @@ class Supervisor:
         return reader
 
     def stop_game(self, timeout=60):
+        # A second caller (a docker stop during a restart) waits for the save under way instead of
+        # killing the server in the middle of it.
+        with self.stop_lock:
+            self._stop_game(timeout)
+
+    def _stop_game(self, timeout):
         process = self.process
         if not process or process.poll() is not None:
             return
@@ -936,7 +1045,8 @@ class Supervisor:
         while not self.stopping.is_set():
             self.wake.clear()
             try:
-                reader = self.launch()
+                # Two early deaths in a row: fetch the server again, in case its files are damaged.
+                reader = self.launch(reinstall=failures == 2)
             except Blocked as error:
                 self.state, self.reason = 'blocked', str(error)
                 log(self.reason)
@@ -970,9 +1080,19 @@ class Supervisor:
             if self.stopping.is_set():
                 break
             reader.join(5)
+            if self.load_failed:
+                self.state = 'blocked'
+                self.reason = (f'{self.settings["world"]} could not be loaded: the file may be damaged. '
+                               'Restore a world backup from the Backup tab, then restart.')
+                log(self.reason)
+                self.wake.wait(600)
+                continue
             asked = self.wake.is_set()
             failures = 0 if asked or time.time() - began > 600 else failures + 1
-            self.state = 'restarting'
+            # A crash loop is not healthy.
+            self.state = 'failed' if failures >= 5 else 'restarting'
+            if failures >= 5:
+                self.reason = 'The server keeps stopping right after it starts. See the Console tab.'
             pause = 300 if failures >= 5 else 5
             log(f'server exited (code {self.process.returncode}); starting again in {pause}s')
             self.stopping.wait(pause)

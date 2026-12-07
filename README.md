@@ -30,7 +30,7 @@ TShock image, so moving one is a change of image.
 | `TERRARIA_EDITION` | `vanilla` (default) or `tshock` |
 | `TERRARIA_VERSION` | `latest` (default), a Terraria version for vanilla (`1.4.6.2`, 1.4.6.1 or newer), or a TShock version (`6.2.1`, 6.2.0 or newer) |
 | `WORLD_FILENAME` | `FluxWorld.wld` |
-| `WORLD_SIZE` | `Small`, `Medium`, `Large`. Unset: small under 1.5 GB of memory, otherwise medium. New worlds only |
+| `WORLD_SIZE` | `Small`, `Medium`, `Large`. Unset: small under 1.5 GB of memory (whatever `-autocreate` says), otherwise `-autocreate`, else medium. New worlds only |
 | `WORLD_DIFFICULTY` | `Classic`, `Expert`, `Master`, `Journey`. New worlds only |
 | `WORLD_EVIL` | `Corruption`, `Crimson` (TShock only; vanilla picks at random) |
 | `WORLD_SEED`, `WORLD_NAME` | new worlds only |
@@ -68,6 +68,13 @@ flux-terraria restart             # save, apply config.json, start again
 ```
 
 `docker stop` saves the world.
+
+## When something goes wrong
+
+- A release that cannot be downloaded: the installed build keeps running.
+- Server files damaged or half synced from another node: downloaded again.
+- A world that does not load: the server stays stopped and says so; nothing is overwritten.
+- Five early exits in a row: state `failed`, retried every five minutes.
 
 ## Versions
 

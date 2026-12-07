@@ -63,6 +63,22 @@ class Settings(Base):
         self.assertNotIn('\nport=1\n', text)
 
 
+class Memory(Base):
+    def test_old_arguments_do_not_make_a_medium_world_on_a_small_plan(self):
+        with mock.patch.object(ft, 'memory_limit_mb', return_value=1000):
+            self.assertEqual(ft.settings_from({}, TSHOCK_ARGS)['size'], '1')
+            self.assertEqual(ft.settings_from({'WORLD_SIZE': 'Medium'}, TSHOCK_ARGS)['size'], '2')
+
+    def test_a_password_keeps_its_spaces(self):
+        text = ft.vanilla_serverconfig(ft.settings_from({}, []), {'Settings': {'ServerPassword': ' p w '}})
+        self.assertIn('\npassword= p w \n', text)
+
+    def test_a_config_without_settings_blocks(self):
+        (self.data / 'config.json').write_text('{"ServerPassword": "x"}')
+        with self.assertRaises(ft.Blocked):
+            ft.read_config()
+
+
 class Config(Base):
     def test_unreadable_config_blocks_instead_of_dropping_the_password(self):
         (self.data / 'config.json').write_text('{ "Settings": {')
@@ -118,6 +134,12 @@ class Hourly(Base):
         ft.hourly_backup(world)
         self.assertEqual(len(list(folder.glob('flux-*-hourly-*'))), 72)
 
+    def test_brackets_in_the_world_name(self):
+        world = self.world(329, 'My[1].wld')
+        os.utime(world, (1_000_000, 1_000_000))
+        self.assertIsNotNone(ft.hourly_backup(world))
+        self.assertIsNone(ft.hourly_backup(world))
+
     def test_not_while_it_is_being_written(self):
         self.assertIsNone(ft.hourly_backup(self.world(329)))
 
@@ -132,12 +154,30 @@ class Versions(Base):
             ft.resolve({'edition': 'vanilla', 'version': '1.4.5.8'})
 
     def test_a_failed_lookup_keeps_the_installed_build(self):
-        folder = ft.install_dir('vanilla', '1.4.6.1')
-        folder.mkdir(parents=True)
-        (folder / '.flux.json').write_text(json.dumps(
-            {'edition': 'vanilla', 'version': '1.4.6.1', 'terraria': '1.4.6.1', 'url': ''}))
+        self.fake_install('1.4.6.1')
         with mock.patch.object(ft, 'http_get', side_effect=OSError('down')):
             self.assertEqual(ft.resolve({'edition': 'vanilla', 'version': 'latest'})['version'], '1.4.6.1')
+
+    def fake_install(self, version):
+        folder = ft.install_dir('vanilla', version)
+        folder.mkdir(parents=True)
+        (folder / 'bin').write_bytes(b'server')
+        (folder / '.flux.json').write_text(json.dumps(
+            {'edition': 'vanilla', 'version': version, 'terraria': version, 'url': '', 'files': {'bin': 6}}))
+        return folder
+
+    def test_a_half_synced_install_does_not_count(self):
+        folder = self.fake_install('1.4.6.1')
+        (folder / 'bin').write_bytes(b'se')
+        self.assertEqual(ft.installed('vanilla'), [])
+
+    def test_a_release_that_cannot_be_fetched_runs_the_installed_one(self):
+        self.fake_install('1.4.6.1')
+        new = {'edition': 'vanilla', 'version': '1.4.6.2', 'terraria': '1.4.6.2', 'url': 'http://127.0.0.1:1/x'}
+        build, folder = ft.install_or_fall_back(
+            {'edition': 'vanilla', 'version': 'latest', 'world': 'FluxWorld.wld'}, new)
+        self.assertEqual(build['version'], '1.4.6.1')
+        self.assertTrue((folder / 'bin').exists())
 
     def test_tshock_releases_carry_their_terraria_version(self):
         asset = lambda name: {'name': name, 'browser_download_url': 'u/' + name}
